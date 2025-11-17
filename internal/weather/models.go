@@ -20,10 +20,14 @@ var providers = [...]string{ProviderOpenWeatherMap, ProviderOpenMeteo}
 var ErrUnsupportedQuery = errors.New("unsupported query")
 
 type GeoResult struct {
-	ID        int     `json:"id"`
-	Name      string  `json:"name"`
-	Latitude  float64 `json:"latitude"`
-	Longitude float64 `json:"longitude"`
+	ID          int     `json:"id"`
+	Name        string  `json:"name"`
+	Latitude    float64 `json:"latitude"`
+	Longitude   float64 `json:"longitude"`
+	Country     string  `json:"country"`
+	CountryCode string  `json:"country_code"`
+	Admin1      string  `json:"admin1"` // State/Province
+	Admin2      string  `json:"admin2"`
 }
 
 type GeoResponse struct {
@@ -154,18 +158,83 @@ func fetchAndUnmarshal[T any](u string, args ...any) (out T, err error) {
 	return
 }
 
+// parseCityInput parses city input in formats like "Portland,OR" or "Portland,Maine" or "Portland"
+// Returns: cityName, stateFilter, countryFilter
+func parseCityInput(input string) (string, string, string) {
+	parts := strings.Split(input, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+
+	switch len(parts) {
+	case 1:
+		// Just city name: "Portland"
+		return parts[0], "", ""
+	case 2:
+		// City and state/country: "Portland,OR" or "Portland,US"
+		return parts[0], parts[1], ""
+	case 3:
+		// City, state, and country: "Portland,OR,US"
+		return parts[0], parts[1], parts[2]
+	default:
+		// Invalid format, treat as plain city name
+		return input, "", ""
+	}
+}
+
+// matchesFilter checks if a geo result matches the given filters
+func matchesFilter(result GeoResult, stateFilter, countryFilter string) bool {
+	if stateFilter != "" {
+		// Match against Admin1 (state/province)
+		// Support both abbreviations and full names (case-insensitive)
+		stateLower := strings.ToLower(stateFilter)
+		admin1Lower := strings.ToLower(result.Admin1)
+		if admin1Lower != stateLower && !strings.Contains(admin1Lower, stateLower) {
+			return false
+		}
+	}
+
+	if countryFilter != "" {
+		// Match against country or country code (case-insensitive)
+		countryLower := strings.ToLower(countryFilter)
+		if strings.ToLower(result.Country) != countryLower &&
+			strings.ToLower(result.CountryCode) != countryLower {
+			return false
+		}
+	}
+
+	return true
+}
+
 func GetFirstGeoResult(encodedCity string) (*GeoResult, error) {
+	// Parse the city input to extract filters
+	cityName, stateFilter, countryFilter := parseCityInput(encodedCity)
+	encodedCityName := url.QueryEscape(cityName)
+
+	// Fetch multiple results to allow filtering
 	geo, err := fetchAndUnmarshal[GeoResponse](
-		"https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1", encodedCity,
+		"https://geocoding-api.open-meteo.com/v1/search?name=%s&count=10", encodedCityName,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(geo.Results) == 0 {
-		return nil, fmt.Errorf("no results found for city query \"%s\"", encodedCity)
+		return nil, fmt.Errorf("no results found for city query \"%s\"", cityName)
 	}
 
+	// If filters are provided, try to find a matching result
+	if stateFilter != "" || countryFilter != "" {
+		for i := range geo.Results {
+			if matchesFilter(geo.Results[i], stateFilter, countryFilter) {
+				return &geo.Results[i], nil
+			}
+		}
+		// No match found with filters
+		return nil, fmt.Errorf("no results found for city \"%s\" with the specified filters (state: %s, country: %s)", cityName, stateFilter, countryFilter)
+	}
+
+	// No filters provided, return first result
 	return &geo.Results[0], nil
 }
 
@@ -271,14 +340,10 @@ func ConvertOpenWeatherMapToWeather(om OpenWeatherMapWeather, cityName string) W
 }
 
 func FetchWeatherOpenMeteo(config Config) (*Weather, error) {
-	// URL-encode the city name before passing to geocoding
-	encodedCity := url.QueryEscape(config.City)
-
-	cityGeo, err := GetFirstGeoResult(encodedCity)
+	// Pass the city name (with optional state/country filters) to geocoding
+	// The GetFirstGeoResult function will handle parsing and filtering
+	cityGeo, err := GetFirstGeoResult(config.City)
 	if err != nil {
-		if strings.Contains(config.City, " ") || strings.Contains(config.City, ",") {
-			return nil, fmt.Errorf("geocoding failed - %w: %w", ErrUnsupportedQuery, err)
-		}
 		return nil, fmt.Errorf("geocoding failed: %w", err)
 	}
 
@@ -296,13 +361,36 @@ func FetchWeatherOpenMeteo(config Config) (*Weather, error) {
 	return &weather, nil
 }
 
-func FetchWeatherOpenWeatherMap(config Config) (*Weather, error) {
-	// URL encode the city parameter
-	encodedCity := url.QueryEscape(config.City)
+// matchesFilterOpenWeatherMap checks if an OpenWeatherMap geo result matches the given filters
+func matchesFilterOpenWeatherMap(result OpenWeatherMapGeolocationResult, stateFilter, countryFilter string) bool {
+	if stateFilter != "" {
+		// Match against State field (case-insensitive)
+		stateLower := strings.ToLower(stateFilter)
+		stateLowerResult := strings.ToLower(result.State)
+		if stateLowerResult != stateLower && !strings.Contains(stateLowerResult, stateLower) {
+			return false
+		}
+	}
 
-	// Geocoding
+	if countryFilter != "" {
+		// Match against country code (case-insensitive)
+		countryLower := strings.ToLower(countryFilter)
+		if strings.ToLower(result.Country) != countryLower {
+			return false
+		}
+	}
+
+	return true
+}
+
+func FetchWeatherOpenWeatherMap(config Config) (*Weather, error) {
+	// Parse the city input to extract filters
+	cityName, stateFilter, countryFilter := parseCityInput(config.City)
+	encodedCity := url.QueryEscape(cityName)
+
+	// Geocoding - fetch multiple results to allow filtering
 	geoResult, err := fetchAndUnmarshal[[]OpenWeatherMapGeolocationResult](
-		"https://api.openweathermap.org/geo/1.0/direct?q=%s&limit=1&appid=%s",
+		"https://api.openweathermap.org/geo/1.0/direct?q=%s&limit=10&appid=%s",
 		encodedCity,
 		config.ApiKey,
 	)
@@ -311,21 +399,37 @@ func FetchWeatherOpenWeatherMap(config Config) (*Weather, error) {
 	}
 
 	if len(geoResult) == 0 {
-		return nil, fmt.Errorf("no results found for city %s", config.City)
+		return nil, fmt.Errorf("no results found for city %s", cityName)
+	}
+
+	// If filters are provided, try to find a matching result
+	selectedResult := &geoResult[0] // Default to first result
+	if stateFilter != "" || countryFilter != "" {
+		found := false
+		for i := range geoResult {
+			if matchesFilterOpenWeatherMap(geoResult[i], stateFilter, countryFilter) {
+				selectedResult = &geoResult[i]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("no results found for city \"%s\" with the specified filters (state: %s, country: %s)", cityName, stateFilter, countryFilter)
+		}
 	}
 
 	// Actual weather
 	openWeatherMapWeather, err := fetchAndUnmarshal[OpenWeatherMapWeather](
 		"https://api.openweathermap.org/data/2.5/weather?lat=%f&lon=%f&units=metric&appid=%s",
-		geoResult[0].Latitude,
-		geoResult[0].Longitude,
+		selectedResult.Latitude,
+		selectedResult.Longitude,
 		config.ApiKey,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch or decode data: %w", err)
 	}
 
-	weather := ConvertOpenWeatherMapToWeather(openWeatherMapWeather, geoResult[0].City)
+	weather := ConvertOpenWeatherMapToWeather(openWeatherMapWeather, selectedResult.City)
 
 	return &weather, nil
 }

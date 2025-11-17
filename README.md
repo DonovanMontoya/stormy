@@ -39,6 +39,7 @@ partly because I enjoy building clean CLI tools.
 - Current weather conditions with ASCII art representation
 - Temperature, wind, humidity, and precipitation information
 - Customizable units (metric, imperial, standard)
+- **Support for duplicate city names** - disambiguate cities by specifying state/country (e.g., "Portland,OR" vs "Portland,ME")
 - Local configuration file
 - Color support for terminals
 - Compact display mode
@@ -148,6 +149,14 @@ stormy
 # Specify city via command line
 stormy --city "New York"
 
+# Handle duplicate city names by specifying state/province
+stormy --city "Portland,OR"      # Portland, Oregon
+stormy --city "Portland,Maine"   # Portland, Maine
+
+# You can also specify country
+stormy --city "Paris,FR"         # Paris, France
+stormy --city "Paris,TX,US"      # Paris, Texas, USA
+
 # Use imperial units
 stormy --units imperial
 
@@ -159,6 +168,33 @@ stormy --version
 
 # Show help
 stormy --help
+```
+
+### Handling Duplicate City Names
+
+Many cities share the same name across different regions (e.g., Portland exists in both Oregon and Maine). To disambiguate, you can specify the city with additional location information:
+
+**Supported formats:**
+- `City` - Returns the first matching city
+- `City,State` - Filters by state/province (e.g., "Portland,OR" or "Portland,Maine")
+- `City,Country` - Filters by country code (e.g., "Paris,FR")
+- `City,State,Country` - Filters by both state and country (e.g., "Portland,OR,US")
+
+**Examples:**
+```bash
+# Get weather for Portland, Oregon
+stormy --city "Portland,OR"
+
+# Get weather for Portland, Maine
+stormy --city "Portland,ME"
+
+# Get weather for London, UK (not London, Canada)
+stormy --city "London,GB"
+```
+
+This also works in the configuration file:
+```toml
+city = "Portland,OR"
 ```
 
 ## Display Examples
