@@ -20,10 +20,55 @@ var providers = [...]string{ProviderOpenWeatherMap, ProviderOpenMeteo}
 var ErrUnsupportedQuery = errors.New("unsupported query")
 
 type GeoResult struct {
-	ID        int     `json:"id"`
-	Name      string  `json:"name"`
-	Latitude  float64 `json:"latitude"`
-	Longitude float64 `json:"longitude"`
+	ID          int     `json:"id"`
+	Name        string  `json:"name"`
+	Latitude    float64 `json:"latitude"`
+	Longitude   float64 `json:"longitude"`
+	Admin1      string  `json:"admin1"`
+	CountryCode string  `json:"country_code"`
+	Country     string  `json:"country"`
+}
+
+// usStateAbbrev maps 2-letter USPS abbreviations to full state names.
+var usStateAbbrev = map[string]string{
+	"AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
+	"CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware",
+	"FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho",
+	"IL": "Illinois", "IN": "Indiana", "IA": "Iowa", "KS": "Kansas",
+	"KY": "Kentucky", "LA": "Louisiana", "ME": "Maine", "MD": "Maryland",
+	"MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota", "MS": "Mississippi",
+	"MO": "Missouri", "MT": "Montana", "NE": "Nebraska", "NV": "Nevada",
+	"NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico", "NY": "New York",
+	"NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma",
+	"OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina",
+	"SD": "South Dakota", "TN": "Tennessee", "TX": "Texas", "UT": "Utah",
+	"VT": "Vermont", "VA": "Virginia", "WA": "Washington", "WV": "West Virginia",
+	"WI": "Wisconsin", "WY": "Wyoming", "DC": "District of Columbia",
+}
+
+// parseCity splits "Portland, ME" into ("Portland", "ME").
+func parseCity(city string) (name, qualifier string) {
+	parts := strings.SplitN(city, ",", 2)
+	name = strings.TrimSpace(parts[0])
+	if len(parts) == 2 {
+		qualifier = strings.TrimSpace(parts[1])
+	}
+	return
+}
+
+// matchesQualifier returns true if a geocoding result matches a state/country qualifier.
+func matchesQualifier(r GeoResult, qualifier string) bool {
+	q := strings.ToUpper(qualifier)
+	// Expand US state abbreviation (e.g. "ME" → "Maine")
+	if full, ok := usStateAbbrev[q]; ok {
+		if strings.EqualFold(r.Admin1, full) {
+			return true
+		}
+	}
+	// Direct matches against admin1, country code, or country name
+	return strings.EqualFold(r.Admin1, qualifier) ||
+		strings.EqualFold(r.CountryCode, qualifier) ||
+		strings.EqualFold(r.Country, qualifier)
 }
 
 type GeoResponse struct {
@@ -154,19 +199,34 @@ func fetchAndUnmarshal[T any](u string, args ...any) (out T, err error) {
 	return
 }
 
-func GetFirstGeoResult(encodedCity string) (*GeoResult, error) {
+func GetFirstGeoResult(cityName, qualifier string) (*GeoResult, error) {
+	count := 1
+	if qualifier != "" {
+		count = 10
+	}
 	geo, err := fetchAndUnmarshal[GeoResponse](
-		"https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1", encodedCity,
+		"https://geocoding-api.open-meteo.com/v1/search?name=%s&count=%d",
+		url.QueryEscape(cityName), count,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(geo.Results) == 0 {
-		return nil, fmt.Errorf("no results found for city query \"%s\"", encodedCity)
+		return nil, fmt.Errorf("no results found for city %q", cityName)
 	}
 
-	return &geo.Results[0], nil
+	if qualifier == "" {
+		return &geo.Results[0], nil
+	}
+
+	for _, r := range geo.Results {
+		if matchesQualifier(r, qualifier) {
+			return &r, nil
+		}
+	}
+
+	return nil, fmt.Errorf("no results found for %q in %q", cityName, qualifier)
 }
 
 func CodeToSentence(code int) string {
@@ -271,14 +331,10 @@ func ConvertOpenWeatherMapToWeather(om OpenWeatherMapWeather, cityName string) W
 }
 
 func FetchWeatherOpenMeteo(config Config) (*Weather, error) {
-	// URL-encode the city name before passing to geocoding
-	encodedCity := url.QueryEscape(config.City)
+	cityName, qualifier := parseCity(config.City)
 
-	cityGeo, err := GetFirstGeoResult(encodedCity)
+	cityGeo, err := GetFirstGeoResult(cityName, qualifier)
 	if err != nil {
-		if strings.Contains(config.City, " ") || strings.Contains(config.City, ",") {
-			return nil, fmt.Errorf("geocoding failed - %w: %w", ErrUnsupportedQuery, err)
-		}
 		return nil, fmt.Errorf("geocoding failed: %w", err)
 	}
 
@@ -297,8 +353,14 @@ func FetchWeatherOpenMeteo(config Config) (*Weather, error) {
 }
 
 func FetchWeatherOpenWeatherMap(config Config) (*Weather, error) {
-	// URL encode the city parameter
-	encodedCity := url.QueryEscape(config.City)
+	// OWM geocoding supports "city,state,country" — encode each part separately
+	// so commas are preserved in the query parameter.
+	parts := strings.Split(config.City, ",")
+	encodedParts := make([]string, len(parts))
+	for i, p := range parts {
+		encodedParts[i] = url.QueryEscape(strings.TrimSpace(p))
+	}
+	encodedCity := strings.Join(encodedParts, ",")
 
 	// Geocoding
 	geoResult, err := fetchAndUnmarshal[[]OpenWeatherMapGeolocationResult](

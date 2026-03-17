@@ -40,14 +40,19 @@ func init() {
 
 func listenForQuit(stop chan struct{}) {
 	var shouldExit, shouldInterrupt bool
+	fd := int(os.Stdin.Fd())
 	// Switch stdin into 'raw' mode
-	oldState, errRaw := term.MakeRaw(int(os.Stdin.Fd()))
+	oldState, errRaw := term.MakeRaw(fd)
 	if errRaw != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "Error setting raw mode: %v\n", errRaw)
 		return
 	}
-	defer func(fd int, state *term.State) {
-		_ = term.Restore(fd, state)
+	// Make stdin non-blocking so reads return immediately when no key is pressed,
+	// allowing the stop channel to be checked without requiring a keypress.
+	_ = syscall.SetNonblock(fd, true)
+	defer func() {
+		_ = syscall.SetNonblock(fd, false)
+		_ = term.Restore(fd, oldState)
 		if shouldExit {
 			_, _ = ansi.Print("\x1b[?25h") // restore cursor
 			fmt.Printf("\n\n[%s] Stopping now, bye!\n", color.New(color.FgGreen).SprintFunc()("✓"))
@@ -60,7 +65,7 @@ func listenForQuit(stop chan struct{}) {
 			)
 			os.Exit(1)
 		}
-	}(int(os.Stdin.Fd()), oldState)
+	}()
 
 	buffer := make([]byte, 1)
 	for {
@@ -68,20 +73,27 @@ func listenForQuit(stop chan struct{}) {
 		case <-stop:
 			return
 		default:
-			n, err := os.Stdin.Read(buffer)
-			if err != nil || n == 0 {
-				continue
-			}
+		}
 
-			char := buffer[0]
-			if char == 'q' || char == 'Q' {
-				shouldExit = true
-				return
-			}
-			if char == 3 { // Ctrl+C
-				shouldInterrupt = true
-				return
-			}
+		n, err := syscall.Read(fd, buffer)
+		if n == 0 || err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+			// No key available yet; sleep briefly to avoid spinning.
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+
+		char := buffer[0]
+		if char == 'q' || char == 'Q' {
+			shouldExit = true
+			return
+		}
+		if char == 3 { // Ctrl+C
+			shouldInterrupt = true
+			return
 		}
 	}
 }
