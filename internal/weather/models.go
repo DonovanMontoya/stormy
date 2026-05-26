@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -92,6 +93,32 @@ type OpenMeteoWeather struct {
 		WindSpeed10m       float64 `json:"wind_speed_10m"`
 		WindDirection10m   int     `json:"wind_direction_10m"`
 	} `json:"current"`
+}
+
+type OpenMeteoCurrentWeather struct {
+	Latitude       float64 `json:"latitude"`
+	Longitude      float64 `json:"longitude"`
+	CurrentWeather struct {
+		Time          string  `json:"time"`
+		Temperature   float64 `json:"temperature"`
+		WeatherCode   int     `json:"weathercode"`
+		WindSpeed     float64 `json:"windspeed"`
+		WindDirection int     `json:"winddirection"`
+	} `json:"current_weather"`
+}
+
+type WttrWeather struct {
+	CurrentCondition []struct {
+		TempC       string `json:"temp_C"`
+		Humidity    string `json:"humidity"`
+		WeatherCode string `json:"weatherCode"`
+		WeatherDesc []struct {
+			Value string `json:"value"`
+		} `json:"weatherDesc"`
+		WindSpeedKmph   string `json:"windspeedKmph"`
+		WindDirection   string `json:"winddirDegree"`
+		PrecipitationMM string `json:"precipMM"`
+	} `json:"current_condition"`
 }
 
 type OpenWeatherMapGeolocationResult struct {
@@ -206,9 +233,9 @@ func resolveOpenMeteoCurrentCondition(
 
 func fetchAndUnmarshal[T any](u string, args ...any) (out T, err error) {
 	const (
-		requestTimeout = 10 * time.Second
-		maxAttempts    = 3
-		retryDelay     = 300 * time.Millisecond
+		requestTimeout = 5 * time.Second
+		maxAttempts    = 2
+		retryDelay     = 250 * time.Millisecond
 	)
 
 	client := &http.Client{
@@ -427,6 +454,135 @@ func ConvertOpenMeteoToWeather(om OpenMeteoWeather, cityName string) Weather {
 	}
 }
 
+func ConvertOpenMeteoCurrentToWeather(om OpenMeteoCurrentWeather, cityName string) Weather {
+	mainCondition := openMeteoCodeToMainCondition(om.CurrentWeather.WeatherCode)
+
+	return Weather{
+		Weather: []struct {
+			ID          int
+			Main        string
+			Description string
+		}{
+			{
+				ID:          om.CurrentWeather.WeatherCode,
+				Main:        mainCondition,
+				Description: CodeToSentence(om.CurrentWeather.WeatherCode),
+			},
+		},
+		Main: struct {
+			Temp     float64
+			Humidity int
+		}{
+			Temp:     om.CurrentWeather.Temperature,
+			Humidity: 0,
+		},
+		Wind: struct {
+			Speed float64
+			Deg   int
+		}{
+			Speed: om.CurrentWeather.WindSpeed,
+			Deg:   om.CurrentWeather.WindDirection,
+		},
+		Rain: struct {
+			OneHour float64
+		}{},
+		Snow: struct {
+			OneHour float64
+		}{},
+		Clouds: struct {
+			All int
+		}{},
+		Pop:  0,
+		Name: cityName,
+		Dt:   0,
+	}
+}
+
+func ConvertWttrToWeather(wttr WttrWeather, cityName string) Weather {
+	if len(wttr.CurrentCondition) == 0 {
+		return Weather{Name: cityName}
+	}
+
+	current := wttr.CurrentCondition[0]
+	description := "Unknown"
+	if len(current.WeatherDesc) > 0 && current.WeatherDesc[0].Value != "" {
+		description = current.WeatherDesc[0].Value
+	}
+
+	weatherID, _ := strconv.Atoi(current.WeatherCode)
+	temperature, _ := strconv.ParseFloat(current.TempC, 64)
+	humidity, _ := strconv.Atoi(current.Humidity)
+	windSpeed, _ := strconv.ParseFloat(current.WindSpeedKmph, 64)
+	windDirection, _ := strconv.Atoi(current.WindDirection)
+	precipitation, _ := strconv.ParseFloat(current.PrecipitationMM, 64)
+	mainCondition := wttrDescriptionToMainCondition(description)
+
+	return Weather{
+		Weather: []struct {
+			ID          int
+			Main        string
+			Description string
+		}{
+			{
+				ID:          weatherID,
+				Main:        mainCondition,
+				Description: description,
+			},
+		},
+		Main: struct {
+			Temp     float64
+			Humidity int
+		}{
+			Temp:     temperature,
+			Humidity: humidity,
+		},
+		Wind: struct {
+			Speed float64
+			Deg   int
+		}{
+			Speed: windSpeed,
+			Deg:   windDirection,
+		},
+		Rain: struct {
+			OneHour float64
+		}{
+			OneHour: precipitation,
+		},
+		Snow: struct {
+			OneHour float64
+		}{},
+		Clouds: struct {
+			All int
+		}{},
+		Pop:  0,
+		Name: cityName,
+		Dt:   0,
+	}
+}
+
+func wttrDescriptionToMainCondition(description string) string {
+	description = strings.ToLower(description)
+
+	switch {
+	case strings.Contains(description, "thunder"):
+		return ConditionThunderstorm
+	case strings.Contains(description, "snow") || strings.Contains(description, "sleet") || strings.Contains(description, "ice"):
+		return ConditionSnow
+	case strings.Contains(description, "drizzle"):
+		return ConditionDrizzle
+	case strings.Contains(description, "rain") || strings.Contains(description, "shower"):
+		return ConditionRain
+	case strings.Contains(description, "fog") || strings.Contains(description, "mist"):
+		return ConditionFog
+	case strings.Contains(description, "cloud") || strings.Contains(description, "overcast"):
+		return ConditionClouds
+	case strings.Contains(description, "clear") || strings.Contains(description, "sunny"):
+		return ConditionClear
+	default:
+		return ConditionUnknown
+	}
+}
+
 func ConvertOpenWeatherMapToWeather(om OpenWeatherMapWeather, cityName string) Weather {
 	return Weather{
 		Weather: []struct {
@@ -483,7 +639,37 @@ func FetchWeatherOpenMeteo(config Config) (*Weather, error) {
 		cityGeo.Longitude,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch or decode data: %w", err)
+		detailedErr := err
+		openMeteoWeather, err = fetchAndUnmarshal[OpenMeteoWeather](
+			"https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m,wind_direction_10m&wind_speed_unit=kmh&temperature_unit=celsius",
+			cityGeo.Latitude,
+			cityGeo.Longitude,
+		)
+		if err != nil {
+			minimalErr := err
+			currentWeather, err := fetchAndUnmarshal[OpenMeteoCurrentWeather](
+				"https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current_weather=true&wind_speed_unit=kmh&temperature_unit=celsius",
+				cityGeo.Latitude,
+				cityGeo.Longitude,
+			)
+			if err != nil {
+				legacyErr := err
+				wttrWeather, err := fetchAndUnmarshal[WttrWeather](
+					"https://wttr.in/%f,%f?format=j1",
+					cityGeo.Latitude,
+					cityGeo.Longitude,
+				)
+				if err != nil {
+					return nil, fmt.Errorf("failed to fetch or decode data: detailed request failed: %v; fallback request failed: %v; legacy fallback request failed: %v; wttr fallback request failed: %w", detailedErr, minimalErr, legacyErr, err)
+				}
+
+				weather := ConvertWttrToWeather(wttrWeather, cityGeo.Name)
+				return &weather, nil
+			}
+
+			weather := ConvertOpenMeteoCurrentToWeather(currentWeather, cityGeo.Name)
+			return &weather, nil
+		}
 	}
 
 	weather := ConvertOpenMeteoToWeather(openMeteoWeather, cityGeo.Name)
