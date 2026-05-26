@@ -115,6 +115,7 @@ file on first run:
 - `showcityname`: Whether to display the city name (`true` or `false`).
 - `use_colors`: Enables and disables text colors (`true` or `false`).
 - `live_mode`: Enables the "live" mode — long-running mode with frequent polling, never stops (`true` or `false`).
+- `animate`: Enables ASCII icon animation in live mode (`true` or `false`). Defaults to `false`.
 - `compact`: Use a more compact display format (`true` or `false`).
 
 ### Example Config
@@ -129,6 +130,7 @@ units = "metric"
 showcityname = false
 use_colors = false
 live_mode = false
+animate = false
 compact = false
 ```
 
@@ -142,6 +144,7 @@ units = "metric"
 showcityname = false
 use_colors = false
 live_mode = false
+animate = false
 compact = false
 ```
 
@@ -161,6 +164,9 @@ stormy --units imperial
 
 # Use compact display mode
 stormy --compact
+
+# Disable ASCII animation in live mode
+stormy --no-animate
 
 # Show version
 stormy --version

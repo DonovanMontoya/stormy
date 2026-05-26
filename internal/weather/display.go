@@ -55,9 +55,7 @@ func getWindDirectionSymbol(degrees int) string {
 	return directionSymbols[index]
 }
 
-// DisplayWeather renders the weather data with ASCII art
-func DisplayWeather(weather *Weather, config Config) {
-	// Get the main weather condition
+func getPrimaryCondition(weather *Weather) (Condition, string, int) {
 	mainWeather := ConditionUnknown
 	description := "unknown conditions"
 	weatherID := 0
@@ -66,6 +64,19 @@ func DisplayWeather(weather *Weather, config Config) {
 		description = weather.Weather[0].Description
 		weatherID = weather.Weather[0].ID
 	}
+
+	return mainWeather, description, weatherID
+}
+
+// DisplayWeather renders the weather data with ASCII art.
+func DisplayWeather(weather *Weather, config Config) int {
+	return DisplayWeatherFrame(weather, config, 0)
+}
+
+// DisplayWeatherFrame renders a specific animation frame for the current weather.
+func DisplayWeatherFrame(weather *Weather, config Config, frame int) int {
+	// Get the main weather condition
+	mainWeather, description, weatherID := getPrimaryCondition(weather)
 
 	// Determine units based on config
 	var windSpeedUnits, tempUnit string
@@ -101,8 +112,9 @@ func DisplayWeather(weather *Weather, config Config) {
 
 	// Format precipitation info
 	precipitationMM := 0.0
-	if weather.Rain.OneHour > 0 {
-		precipitationMM = weather.Rain.OneHour
+	precipitationMM = weather.Rain.OneHour
+	if weather.Snow.OneHour > 0 {
+		precipitationMM += weather.Snow.OneHour
 	}
 
 	popPercent := 0
@@ -155,7 +167,7 @@ func DisplayWeather(weather *Weather, config Config) {
 		precipitationDisplay := fmt.Sprintf("%.1fmm | %d%%", precipitationMM, popPercent)
 
 		// For compact mode, we'll just pass these values directly to the display function
-		displayWeatherArtCompact(
+		return displayWeatherArtCompact(
 			mainWeather,
 			weatherID,
 			cityName,
@@ -165,12 +177,18 @@ func DisplayWeather(weather *Weather, config Config) {
 			humidityDisplay,
 			precipitationDisplay,
 			config,
+			frame,
 		)
-		return
 	}
 
 	// For standard mode, display with aligned labels and values
-	displayWeatherArtAligned(mainWeather, weatherID, labels, values, config)
+	return displayWeatherArtAligned(mainWeather, weatherID, labels, values, config, frame)
+}
+
+// AnimationFrameCount returns the number of available animation frames.
+func AnimationFrameCount(weather *Weather) int {
+	mainWeather, _, weatherID := getPrimaryCondition(weather)
+	return getWeatherAnimationFrameCount(mainWeather, weatherID)
 }
 
 // getColoredWeatherText returns a colored weather text based on the condition
@@ -194,9 +212,11 @@ func getColoredWeatherText(mainWeather, description string) string {
 }
 
 // displayWeatherArtAligned shows ASCII art with vertically aligned labels and values
-func displayWeatherArtAligned(mainWeather string, weatherID int, labels, values []string, config Config) {
+func displayWeatherArtAligned(
+	mainWeather string, weatherID int, labels, values []string, config Config, frame int,
+) int {
 	// Get the weather icon
-	iconLines := getWeatherIcon(mainWeather, weatherID, config.UseColors)
+	iconLines := getWeatherIcon(mainWeather, weatherID, config.UseColors, frame)
 
 	// Find the maximum label length for alignment
 	maxLabelLen := 0
@@ -262,25 +282,17 @@ func displayWeatherArtAligned(mainWeather string, weatherID int, labels, values 
 
 	textLines = append(textLines, "") // Empty line to match icon bottom spacing
 
-	// Print icon and text lines together
-	for i := 0; i < len(iconLines); i++ {
-		iconLine := iconLines[i]
-		textLine := ""
-		if i < len(textLines) {
-			textLine = textLines[i]
-		}
-		fmt.Printf("%s  %s\n", iconLine, textLine)
-	}
+	return printWeatherBlock(iconLines, textLines)
 }
 
 // displayWeatherArtCompact shows ASCII art with compact formatting
 func displayWeatherArtCompact(
 	mainWeather string, weatherID int, cityName, weatherDisplay,
-	tempDisplay, windDisplay, humidityDisplay, precipDisplay string, config Config,
-) {
+	tempDisplay, windDisplay, humidityDisplay, precipDisplay string, config Config, frame int,
+) int {
 
 	// Get the weather icon
-	iconLines := getWeatherIcon(mainWeather, weatherID, config.UseColors)
+	iconLines := getWeatherIcon(mainWeather, weatherID, config.UseColors, frame)
 
 	// Apply colors if enabled
 	if config.UseColors {
@@ -316,13 +328,26 @@ func displayWeatherArtCompact(
 
 	textLines = append(textLines, "") // Empty line to match icon bottom spacing
 
-	// Print icon and text lines together
-	for i := 0; i < len(iconLines); i++ {
-		iconLine := iconLines[i]
+	return printWeatherBlock(iconLines, textLines)
+}
+
+func printWeatherBlock(iconLines, textLines []string) int {
+	totalLines := len(iconLines)
+	if len(textLines) > totalLines {
+		totalLines = len(textLines)
+	}
+
+	for i := 0; i < totalLines; i++ {
+		iconLine := weatherArtBlank
 		textLine := ""
+		if i < len(iconLines) {
+			iconLine = iconLines[i]
+		}
 		if i < len(textLines) {
 			textLine = textLines[i]
 		}
-		fmt.Printf("%s  %s\n", iconLine, textLine)
+		fmt.Printf("\r%s  %s\n", iconLine, textLine)
 	}
+
+	return totalLines
 }

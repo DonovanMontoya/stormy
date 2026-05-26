@@ -18,13 +18,26 @@ import (
 // version is set during build time using -ldflags
 var version = "dev"
 
+const (
+	liveRefreshInterval = 15 * time.Second
+	animationFrameDelay = 800 * time.Millisecond
+)
+
+func restoreTerminal() {
+	_, _ = ansi.Print("\x1b[?25h\x1b[?1049l")
+}
+
+func prepareLiveTerminal() {
+	_, _ = ansi.Print("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
+}
+
 func init() {
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	go func() {
 		stop := <-c
 		// reset cursor visibility for live mode
-		_, _ = ansi.Print("\x1b[?25h")
+		restoreTerminal()
 		switch stop {
 		case os.Interrupt, syscall.SIGTERM:
 			_, _ = fmt.Fprintf(
@@ -54,12 +67,12 @@ func listenForQuit(stop chan struct{}) {
 		_ = syscall.SetNonblock(fd, false)
 		_ = term.Restore(fd, oldState)
 		if shouldExit {
-			_, _ = ansi.Print("\x1b[?25h") // restore cursor
+			restoreTerminal()
 			fmt.Printf("\n\n[%s] Stopping now, bye!\n", color.New(color.FgGreen).SprintFunc()("✓"))
 			os.Exit(0)
 		}
 		if shouldInterrupt {
-			_, _ = ansi.Print("\x1b[?25h") // restore cursor
+			restoreTerminal()
 			_, _ = fmt.Fprintf(
 				os.Stderr, "\n\n[%s] Program interrupted. Bye!\n", color.New(color.FgRed).SprintFunc()("x"),
 			)
@@ -147,15 +160,18 @@ func main() {
 		}
 	}
 
-	fetchAndDisplay(config, false)
+	if config.LiveMode {
+		runLiveMode(config)
+		return
+	}
+
+	weather.DisplayWeather(fetchWeatherOrExit(config), config)
 }
 
-// fetchAndDisplay fetches weather data and displays it according to the given configuration.
-// clearDisplay determines whether the screen should be cleared before displaying updated information.
-func fetchAndDisplay(config weather.Config, clearDisplay bool) {
-	// Fetch weather data
+func fetchWeatherOrExit(config weather.Config) *weather.Weather {
 	weatherData, err := weather.FetchWeather(config)
 	if err != nil {
+		restoreTerminal()
 		_, _ = fmt.Fprintf(os.Stderr, "Failed to fetch weather data: %v\n", err)
 		if errors.Is(err, weather.ErrUnsupportedQuery) {
 			_, _ = fmt.Fprintf(
@@ -163,31 +179,80 @@ func fetchAndDisplay(config weather.Config, clearDisplay bool) {
 				weather.ProviderOpenMeteo,
 			)
 		} else {
-			_, _ = fmt.Fprintln(os.Stderr, "Please check your internet connection and API key.")
+			if config.Provider == weather.ProviderOpenWeatherMap {
+				_, _ = fmt.Fprintln(os.Stderr, "Please check your internet connection and API key.")
+			} else {
+				_, _ = fmt.Fprintln(os.Stderr, "Please check your internet connection.")
+			}
 		}
 		os.Exit(1)
 	}
 
-	// Clear screen in live mode
-	if clearDisplay {
-		_, _ = ansi.Printf("\x1b[%dA\x1b[J", 7) // maximum number of displayed lines
-	}
+	return weatherData
+}
 
-	// Display the weather
-	weather.DisplayWeather(weatherData, config)
+func resetLiveRender() {
+	_, _ = ansi.Print("\x1b[2J\x1b[H")
+}
 
-	// Loop in live mode
-	if !config.LiveMode {
-		return
-	}
-	if !clearDisplay {
-		// hide cursor on live mode startup
-		_, _ = ansi.Print("\x1b[?25l")
-	}
-	// handle q press
+func runLiveMode(config weather.Config) {
+	weatherData := fetchWeatherOrExit(config)
+
+	prepareLiveTerminal()
 	stop := make(chan struct{})
 	go listenForQuit(stop)
-	time.Sleep(15 * time.Second)
-	stop <- struct{}{}
-	fetchAndDisplay(config, true)
+	defer close(stop)
+
+	weather.DisplayWeatherFrame(weatherData, config, 0)
+	frameCount := weather.AnimationFrameCount(weatherData)
+	frame := 0
+
+	refreshTicker := time.NewTicker(liveRefreshInterval)
+	defer refreshTicker.Stop()
+
+	var animationTicker *time.Ticker
+	if config.Animate && frameCount > 1 {
+		animationTicker = time.NewTicker(animationFrameDelay)
+		defer animationTicker.Stop()
+	}
+
+	var animationCh <-chan time.Time
+	if animationTicker != nil {
+		animationCh = animationTicker.C
+	}
+
+	for {
+		select {
+		case <-animationCh:
+			frame = (frame + 1) % frameCount
+			resetLiveRender()
+			weather.DisplayWeatherFrame(weatherData, config, frame)
+		case <-refreshTicker.C:
+			refreshedWeather, err := weather.FetchWeather(config)
+			if err != nil {
+				resetLiveRender()
+				weather.DisplayWeatherFrame(weatherData, config, frame)
+				_, _ = fmt.Fprintf(
+					os.Stderr,
+					"\nRefresh failed: %v (keeping last successful weather data)\n",
+					err,
+				)
+				continue
+			}
+			weatherData = refreshedWeather
+			frame = 0
+			frameCount = weather.AnimationFrameCount(weatherData)
+			if animationTicker != nil {
+				animationTicker.Stop()
+				animationTicker = nil
+				animationCh = nil
+			}
+			if config.Animate && frameCount > 1 {
+				animationTicker = time.NewTicker(animationFrameDelay)
+				animationCh = animationTicker.C
+			}
+			resetLiveRender()
+			weather.DisplayWeatherFrame(weatherData, config, frame)
+		}
+	}
 }

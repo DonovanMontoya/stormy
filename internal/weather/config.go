@@ -21,13 +21,17 @@ type Config struct {
 	ShowCityName bool   `toml:"showcityname"`
 	UseColors    bool   `toml:"use_colors"`
 	LiveMode     bool   `toml:"live_mode"`
+	Animate      bool   `toml:"animate"`
 	Compact      bool   `toml:"compact"`
 }
 
 // Flags holds command line flags
 type Flags struct {
-	City, Units            string
-	Compact, Help, Version bool
+	City, Units   string
+	Compact       bool
+	Animate       bool
+	NoAnimate     bool
+	Help, Version bool
 }
 
 const (
@@ -47,6 +51,7 @@ func DefaultConfig() Config {
 		ShowCityName: false,
 		UseColors:    true,
 		LiveMode:     false,
+		Animate:      false,
 		Compact:      false,
 	}
 }
@@ -168,6 +173,9 @@ func ReadConfig() Config {
 			if liveMode, ok := partialConfig["live_mode"].(bool); ok {
 				defaultConfig.LiveMode = liveMode
 			}
+			if animate, ok := partialConfig["animate"].(bool); ok {
+				defaultConfig.Animate = animate
+			}
 			if compact, ok := partialConfig["compact"].(bool); ok {
 				defaultConfig.Compact = compact
 			}
@@ -220,6 +228,8 @@ func ParseFlags() (flags Flags) {
 	flag.StringVar(&flags.City, "city", "", "City to get weather for")
 	flag.StringVar(&flags.Units, "units", "", fmt.Sprintf("Units (%s)", strings.Join(validUnits[:], ", ")))
 	flag.BoolVar(&flags.Compact, "compact", false, "Compact display mode")
+	flag.BoolVar(&flags.Animate, "animate", false, "Enable ASCII animation in live mode")
+	flag.BoolVar(&flags.NoAnimate, "no-animate", false, "Disable ASCII animation in live mode")
 	flag.BoolVar(&flags.Help, "help", false, "Show help")
 	flag.BoolVar(&flags.Version, "version", false, "Show version information")
 
@@ -252,5 +262,11 @@ func ApplyFlags(config *Config, flags Flags) {
 	}
 	if flags.Compact {
 		config.Compact = true
+	}
+	if flags.Animate {
+		config.Animate = true
+	}
+	if flags.NoAnimate {
+		config.Animate = false
 	}
 }
