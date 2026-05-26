@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -204,10 +205,35 @@ func resolveOpenMeteoCurrentCondition(
 }
 
 func fetchAndUnmarshal[T any](u string, args ...any) (out T, err error) {
+	const (
+		requestTimeout = 10 * time.Second
+		maxAttempts    = 3
+		retryDelay     = 300 * time.Millisecond
+	)
+
+	client := &http.Client{
+		Timeout: requestTimeout,
+	}
+
 	var resp *http.Response
-	resp, err = http.Get(fmt.Sprintf(u, args...))
+	requestURL := fmt.Sprintf(u, args...)
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		resp, err = client.Get(requestURL)
+		if err == nil && !shouldRetryStatus(resp.StatusCode) {
+			break
+		}
+
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+
+		if attempt < maxAttempts {
+			time.Sleep(retryDelay)
+		}
+	}
 	if err != nil {
-		return
+		return out, err
 	}
 	defer func(body io.ReadCloser) {
 		_ = body.Close()
@@ -226,6 +252,10 @@ func fetchAndUnmarshal[T any](u string, args ...any) (out T, err error) {
 
 	err = json.NewDecoder(resp.Body).Decode(&out)
 	return
+}
+
+func shouldRetryStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
 }
 
 func GetFirstGeoResult(cityName, qualifier string) (*GeoResult, error) {
