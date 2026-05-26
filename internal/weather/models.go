@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -119,6 +120,12 @@ type WttrWeather struct {
 		WindDirection   string `json:"winddirDegree"`
 		PrecipitationMM string `json:"precipMM"`
 	} `json:"current_condition"`
+}
+
+type weatherFetchResult struct {
+	name    string
+	weather *Weather
+	err     error
 }
 
 type OpenWeatherMapGeolocationResult struct {
@@ -633,48 +640,121 @@ func FetchWeatherOpenMeteo(config Config) (*Weather, error) {
 		return nil, fmt.Errorf("geocoding failed: %w", err)
 	}
 
-	openMeteoWeather, err := fetchAndUnmarshal[OpenMeteoWeather](
-		"https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current=temperature_2m,weather_code,precipitation,rain,showers,snowfall,relative_humidity_2m,wind_speed_10m,wind_direction_10m&wind_speed_unit=kmh&temperature_unit=celsius",
-		cityGeo.Latitude,
-		cityGeo.Longitude,
-	)
-	if err != nil {
-		detailedErr := err
-		openMeteoWeather, err = fetchAndUnmarshal[OpenMeteoWeather](
-			"https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m,wind_direction_10m&wind_speed_unit=kmh&temperature_unit=celsius",
-			cityGeo.Latitude,
-			cityGeo.Longitude,
-		)
-		if err != nil {
-			minimalErr := err
-			currentWeather, err := fetchAndUnmarshal[OpenMeteoCurrentWeather](
-				"https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current_weather=true&wind_speed_unit=kmh&temperature_unit=celsius",
-				cityGeo.Latitude,
-				cityGeo.Longitude,
-			)
-			if err != nil {
-				legacyErr := err
-				wttrWeather, err := fetchAndUnmarshal[WttrWeather](
-					"https://wttr.in/%f,%f?format=j1",
-					cityGeo.Latitude,
-					cityGeo.Longitude,
+	return fetchOpenMeteoWithFallbacks(cityGeo.Latitude, cityGeo.Longitude, cityGeo.Name)
+}
+
+func fetchOpenMeteoWithFallbacks(latitude, longitude float64, cityName string) (*Weather, error) {
+	fetchers := []struct {
+		name string
+		run  func() (*Weather, error)
+	}{
+		{
+			name: "detailed request",
+			run: func() (*Weather, error) {
+				openMeteoWeather, err := fetchAndUnmarshal[OpenMeteoWeather](
+					"https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current=temperature_2m,weather_code,precipitation,rain,showers,snowfall,relative_humidity_2m,wind_speed_10m,wind_direction_10m&wind_speed_unit=kmh&temperature_unit=celsius",
+					latitude,
+					longitude,
 				)
 				if err != nil {
-					return nil, fmt.Errorf("failed to fetch or decode data: detailed request failed: %v; fallback request failed: %v; legacy fallback request failed: %v; wttr fallback request failed: %w", detailedErr, minimalErr, legacyErr, err)
+					return nil, err
 				}
 
-				weather := ConvertWttrToWeather(wttrWeather, cityGeo.Name)
+				weather := ConvertOpenMeteoToWeather(openMeteoWeather, cityName)
 				return &weather, nil
-			}
+			},
+		},
+		{
+			name: "fallback request",
+			run: func() (*Weather, error) {
+				openMeteoWeather, err := fetchAndUnmarshal[OpenMeteoWeather](
+					"https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m,wind_direction_10m&wind_speed_unit=kmh&temperature_unit=celsius",
+					latitude,
+					longitude,
+				)
+				if err != nil {
+					return nil, err
+				}
 
-			weather := ConvertOpenMeteoCurrentToWeather(currentWeather, cityGeo.Name)
-			return &weather, nil
-		}
+				weather := ConvertOpenMeteoToWeather(openMeteoWeather, cityName)
+				return &weather, nil
+			},
+		},
+		{
+			name: "legacy fallback request",
+			run: func() (*Weather, error) {
+				currentWeather, err := fetchAndUnmarshal[OpenMeteoCurrentWeather](
+					"https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current_weather=true&wind_speed_unit=kmh&temperature_unit=celsius",
+					latitude,
+					longitude,
+				)
+				if err != nil {
+					return nil, err
+				}
+
+				weather := ConvertOpenMeteoCurrentToWeather(currentWeather, cityName)
+				return &weather, nil
+			},
+		},
+		{
+			name: "wttr fallback request",
+			run: func() (*Weather, error) {
+				wttrWeather, err := fetchAndUnmarshal[WttrWeather](
+					"https://wttr.in/%f,%f?format=j1",
+					latitude,
+					longitude,
+				)
+				if err != nil {
+					return nil, err
+				}
+
+				weather := ConvertWttrToWeather(wttrWeather, cityName)
+				return &weather, nil
+			},
+		},
 	}
 
-	weather := ConvertOpenMeteoToWeather(openMeteoWeather, cityGeo.Name)
+	results := make(chan weatherFetchResult, len(fetchers))
+	var wg sync.WaitGroup
+	wg.Add(len(fetchers))
 
-	return &weather, nil
+	for _, fetcher := range fetchers {
+		go func() {
+			defer wg.Done()
+
+			weather, err := fetcher.run()
+			results <- weatherFetchResult{
+				name:    fetcher.name,
+				weather: weather,
+				err:     err,
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	failures := make([]weatherFetchResult, 0, len(fetchers))
+	for result := range results {
+		if result.err == nil {
+			return result.weather, nil
+		}
+
+		failures = append(failures, result)
+	}
+
+	return nil, fmt.Errorf("failed to fetch or decode data: %s", formatWeatherFetchFailures(failures))
+}
+
+func formatWeatherFetchFailures(failures []weatherFetchResult) string {
+	parts := make([]string, 0, len(failures))
+	for _, failure := range failures {
+		parts = append(parts, fmt.Sprintf("%s failed: %v", failure.name, failure.err))
+	}
+
+	return strings.Join(parts, "; ")
 }
 
 func FetchWeatherOpenWeatherMap(config Config) (*Weather, error) {
